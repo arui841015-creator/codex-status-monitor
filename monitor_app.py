@@ -272,6 +272,9 @@ class MonitorApp(tk.Tk):
         self.vars["db_port"] = tk.StringVar(value=str(doubao.get("port") or DEFAULT_CDP_PORT))
         self.vars["db_interval"] = tk.StringVar(value=str(doubao.get("interval", 2.0)))
         self.vars["db_exe"] = tk.StringVar(value=str(doubao.get("executable") or ""))
+        # Doubao comes back without the debug port every time it restarts on its
+        # own, so keeping the channel alive means relaunching it.
+        self.vars["db_auto"] = tk.BooleanVar(value=bool(doubao.get("auto_relaunch", True)))
         # Live read-back: with edge-only publishing an idle Doubao emits
         # nothing at all, so without this the channel looks dead.
         self.vars["db_state"] = tk.StringVar(value="")
@@ -305,6 +308,9 @@ class MonitorApp(tk.Tk):
         )
         ttk.Button(channels, text="用调试端口启动豆包", command=self._launch_doubao).grid(
             row=8, column=2, columnspan=2, sticky="w", padx=(18, 0), pady=(6, 0)
+        )
+        ttk.Checkbutton(channels, text="没端口时自动重启", variable=self.vars["db_auto"]).grid(
+            row=8, column=0, sticky="w", pady=(6, 0)
         )
         self.doubao_state_label = ttk.Label(
             channels, textvariable=self.vars["db_state"], foreground="#888", wraplength=340, justify="left",
@@ -445,6 +451,7 @@ class MonitorApp(tk.Tk):
             "interval": db_interval,
             "port": db_port,
             "executable": str(self.vars["db_exe"].get()).strip(),
+            "auto_relaunch": bool(self.vars["db_auto"].get()),
         }
         if not enabled_platforms(config):
             raise ValueError("请至少勾选一个监听渠道")
@@ -690,14 +697,21 @@ class MonitorApp(tk.Tk):
             self.doubao_state_label.configure(foreground="#888")
             return
         if status.get("ok"):
-            source = "调试端口" if status.get("source") == "cdp" else "窗口读取"
+            via_cdp = status.get("source") == "cdp"
             state = {"idle": "空闲", "thinking": "思考中", "working": "执行中"}.get(status.get("state"), status.get("state"))
             title = status.get("title") or ""
-            text = f"● 已读到（{source}）· {state}"
-            if title and title not in ("豆包", "Doubao"):
-                text += f"：{title[:18]}"
+            if via_cdp:
+                text = f"● 已读到（调试端口）· {state}"
+                if title and title not in ("豆包", "Doubao"):
+                    text += f"：{title[:18]}"
+                self.doubao_state_label.configure(foreground="#0a6" if state != "空闲" else "#4a8")
+            else:
+                # UIA only sees control names; the transcript lives in a WebView,
+                # so this path can never report "执行中". Saying "已读到" here is
+                # what made a blind channel look healthy.
+                text = f"● 窗口读取（不可靠）· 只能报空闲，读不到执行中"
+                self.doubao_state_label.configure(foreground="#c60")
             self.vars["db_state"].set(text)
-            self.doubao_state_label.configure(foreground="#0a6" if state != "空闲" else "#4a8")
         else:
             reason = str(status.get("error") or "读不到豆包")
             if "没有在运行" in reason:

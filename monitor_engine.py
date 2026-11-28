@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from codex_reader import CodexReadError, CodexReader
-from doubao_reader import DEFAULT_CDP_PORT, DoubaoReader
+from doubao_reader import DEFAULT_CDP_PORT, DoubaoReader, doubao_pids, launch_debug, port_open
 
 DEVICE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{2,63}$")
 RESERVED_IDS = {"default", "public", "unknown", "none", "replace_me", "replace-me"}
@@ -55,6 +55,9 @@ FINAL_STATES = {"worked", "failed", "canceled"}
 ACTIVE_STATES = {"thinking", "working", "responding", "waiting"}
 # Human wording for the log line that confirms the Doubao channel is readable.
 DOUBAO_STATE_LABELS = {"idle": "空闲", "thinking": "思考中", "working": "执行中"}
+# Minimum gap between two automatic Doubao relaunches. Every attempt closes the
+# app the user may be typing in, so a failing relaunch must not turn into a loop.
+RELAUNCH_BACKOFF = 180.0
 WORKBUDDY_STATUS = {
     "pending": "thinking", "queued": "thinking", "created": "thinking",
     "running": "working", "working": "working", "processing": "working",
@@ -114,6 +117,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
             # registry records, then every fixed drive are searched in turn.
             # Users with a portable/custom install can pin the path here.
             "executable": "",
+            # Doubao restarts itself (update, crash, user reopening it) and comes
+            # back WITHOUT the debug port, which silently turns the whole channel
+            # into "unreadable". With this on, the watcher relaunches it in debug
+            # mode instead of just complaining. Costs a Doubao restart, so it is
+            # switchable from the UI.
+            "auto_relaunch": True,
         },
     },
 }
@@ -371,10 +380,14 @@ def doubao_events(
     """State machine for the single Doubao conversation on screen.
 
     Returns ``(new_previous, events)`` where each event is ``(state, info)``.
-    Only entering an active state and leaving one produce events, so a poll that
-    keeps finding the same state publishes nothing.
+    The first successful read is always published, idle included: without it the
+    device keeps showing whatever status Doubao had hours ago, which reads
+    exactly like a channel that never works. Every later poll that finds the
+    same state publishes nothing, so the device stays quiet.
     """
     if snap is None:
+        # Unreadable counts as "not working any more" -- the alternative is a
+        # device stuck on WORKING until the next task.
         return (None, [("worked", previous)] if previous else [])
     state = str(snap.get("state") or "idle")
     info = {
@@ -382,12 +395,18 @@ def doubao_events(
         "title": str(snap.get("title") or "豆包"),
         "source": str(snap.get("source") or ""),
     }
+    same = bool(previous) and previous.get("session") == info["session"]
     if state in ACTIVE_STATES:
         current = dict(info, state=state)
-        if previous and previous.get("session") == info["session"] and previous.get("state") == state:
+        if same and previous.get("state") == state:
             return previous, []
         return current, [(state, info)]
-    return (None, [("worked", previous)] if previous else [])
+    # Idle: report it once per conversation so the device shows "nothing running"
+    # with a fresh timestamp, then stay silent until the next task starts.
+    idle = dict(info, state="idle")
+    if same and previous.get("state") not in ACTIVE_STATES:
+        return previous, []
+    return idle, [("worked", info)]
 
 
 class MQTTOutput:
@@ -753,18 +772,29 @@ class MonitorManager:
     def _watch_doubao(self) -> None:
         """Doubao shows one conversation at a time, so there is no window here.
 
-        Only entry into an active state and the fall back to idle are published;
-        a poll that finds Doubao unreadable or idle changes nothing, which keeps
-        the device quiet instead of flapping.
+        The first successful read is published (idle included) and every entry
+        into an active state after that; a poll that finds the same state stays
+        quiet so the device does not flap.
+
+        Doubao is single-instance and only accepts the debug flag at launch, so
+        any restart of its own (update, crash, the user reopening it) drops the
+        port and leaves the channel blind. When that is detected the watcher
+        relaunches it in debug mode itself instead of reporting "unreadable"
+        forever.
         """
         section = self.config["watch"]["doubao"]
         port = int(section.get("port") or DEFAULT_CDP_PORT)
         delay = max(0.5, float(section.get("interval") or 2.0))
+        auto_relaunch = bool(section.get("auto_relaunch", True))
+        exe_hint = section.get("executable") or ""
         reader = DoubaoReader(port, self.log)
         current: dict[str, str] | None = None
         announced = False
         warned = False
         confirmed = False
+        relaunch_after = 0.0
+        relaunch_failures = 0
+        gave_up = False
         while not self._stop.is_set():
             try:
                 snap = reader.snapshot()
@@ -775,10 +805,53 @@ class MonitorManager:
             if snap and not confirmed:
                 # One positive line on the first successful read: without it an
                 # idle Doubao looks exactly like a broken channel, because idle
-                # publishes nothing by design.
+                # publishes only once.
                 confirmed = True
+                warned = False
                 source = "调试端口" if snap.get("source") == "cdp" else "窗口读取"
                 self._emit_log(f"豆包已读到（{source}），当前 {DOUBAO_STATE_LABELS.get(snap.get('state'), snap.get('state'))}")
+
+            # A readable window is NOT a working channel: UIA only sees control
+            # names, and the 工作 transcript is drawn inside a WebView, so the
+            # fallback reports "idle" for a task that is actually running. The
+            # debug port is the only honest source, so keep pushing for it even
+            # when the window read "succeeds".
+            if auto_relaunch and time.time() >= relaunch_after and relaunch_failures < 3:
+                if not port_open(port, timeout=0.3) and doubao_pids():
+                    relaunch_after = time.time() + RELAUNCH_BACKOFF
+                    self._emit_log(
+                        f"豆包在运行但没开调试端口 {port}（窗口读取只能看出空闲，读不到执行中），"
+                        "正在以调试模式重启它（界面里可关闭「没端口时自动重启」）…"
+                    )
+                    try:
+                        message = launch_debug(port, exe_hint, allow_restart=True, wait=30)
+                        self._emit_log(message)
+                        reader = DoubaoReader(port, self.log)
+                        if self._stop.is_set():
+                            break
+                        snap = reader.snapshot()
+                        self._note_doubao(snap, "" if snap else (reader.last_error or "读不到豆包"))
+                        if snap and not confirmed:
+                            confirmed = True
+                            source = "调试端口" if snap.get("source") == "cdp" else "窗口读取"
+                            self._emit_log(
+                                f"豆包已读到（{source}），当前 "
+                                f"{DOUBAO_STATE_LABELS.get(snap.get('state'), snap.get('state'))}"
+                            )
+                        if port_open(port, timeout=0.5):
+                            relaunch_failures = 0
+                        else:
+                            relaunch_failures += 1
+                    except Exception as exc:  # noqa: BLE001 - keep the loop alive
+                        relaunch_failures += 1
+                        self._emit_log(f"自动重启豆包失败（{relaunch_failures}/3）：{exc}")
+            elif relaunch_failures >= 3 and not gave_up:
+                gave_up = True
+                self._emit_log(
+                    "已经连续 3 次没能把豆包切到调试端口，先不再自动重启。"
+                    "请手动点「用调试端口启动豆包」，或确认豆包允许带参数启动。"
+                )
+
             current, events = doubao_events(current, snap)
             for state, info in events:
                 extra = {

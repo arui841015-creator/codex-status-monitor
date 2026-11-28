@@ -125,8 +125,16 @@ def classify_text(text: str) -> str:
 
 
 def conversation_title(raw: object) -> str:
-    """Strip Doubao's app suffix from a page or window title."""
+    """Strip Doubao's app suffix from a page or window title.
+
+    A page that has not opened a conversation yet reports its own location as
+    ``document.title`` (``doubao://doubao-chat/chat``), and using that as a
+    conversation name puts a URL where the device expects a name. Anything that
+    looks like a location is treated as "no name" instead.
+    """
     text = str(raw or "").strip()
+    if "://" in text or text.lower().startswith(("http", "chrome", "about:", "file:")):
+        return ""
     for suffix in TITLE_SUFFIXES:
         if text.lower().endswith(suffix.lower()):
             text = text[: -len(suffix)].strip()
@@ -140,6 +148,10 @@ def session_key(href: object, title: object) -> str:
     ``task_id`` reaches the device inside a single-line ASCII message, so a
     Chinese conversation title cannot be used directly — it is hashed and the
     readable text stays in ``detail.*_raw``.
+
+    The conversation id in the URL wins. Without one, a bare app title (``豆包``)
+    would hash into a random-looking id that changes as the page finishes
+    loading, so the single visible conversation is just ``main``.
     """
     url = str(href or "")
     marker = "/chat/"
@@ -148,7 +160,7 @@ def session_key(href: object, title: object) -> str:
         if tail and tail.isascii():
             return tail[:64]
     name = conversation_title(title)
-    if not name:
+    if not name or name.lower() in APP_TITLES:
         return "main"
     if name.isascii():
         return name[:64].replace(" ", "-")

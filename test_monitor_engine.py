@@ -337,11 +337,40 @@ class MonitorEngineTests(unittest.TestCase):
         idle = {"state": "idle", "session": "7412", "title": "季度报告整理", "source": "cdp"}
         previous, events = doubao_events(previous, idle)
         self.assertEqual([state for state, _ in events], ["worked"])
-        self.assertIsNone(previous)
+        # Idle is remembered so the next idle poll stays silent instead of
+        # republishing the same completion forever.
+        self.assertEqual(previous["state"], "idle")
+        _, events = doubao_events(previous, idle)
+        self.assertEqual(events, [])
         # Losing the source entirely also closes the conversation.
         previous, events = doubao_events({"state": "thinking", "session": "a", "title": "A"}, None)
         self.assertEqual([state for state, _ in events], ["worked"])
         self.assertIsNone(previous)
+
+    def test_doubao_first_read_reports_idle_once(self) -> None:
+        """Starting the watcher on an idle Doubao must still tell the device.
+
+        Otherwise the device keeps the status from the last task, which is
+        indistinguishable from a channel that never reads anything.
+        """
+        idle = {"state": "idle", "session": "main", "title": "豆包", "source": "cdp"}
+        previous, events = doubao_events(None, idle)
+        self.assertEqual([state for state, _ in events], ["worked"])
+        self.assertEqual(events[0][1]["session"], "main")
+        self.assertEqual(previous["state"], "idle")
+        _, events = doubao_events(previous, idle)
+        self.assertEqual(events, [])
+
+    def test_doubao_title_rejects_urls_and_app_name(self) -> None:
+        """The page reports its own location before a conversation opens."""
+        self.assertEqual(conversation_title("doubao://doubao-chat/chat"), "")
+        self.assertEqual(conversation_title("chrome://doubao-chat/chat"), "")
+        self.assertEqual(conversation_title("季度报告整理"), "季度报告整理")
+        # A URL title must not become the session id, and a bare app title is a
+        # single conversation, not one session per launch.
+        self.assertEqual(session_key("chrome://doubao-chat/chat", "doubao://doubao-chat/chat"), "main")
+        self.assertEqual(session_key("", "豆包"), "main")
+        self.assertEqual(session_key("chrome://doubao-chat/chat/38448583348352514", "豆包"), "38448583348352514")
 
     def test_doubao_payload_stays_single_line_ascii(self) -> None:
         manager = self._manager()
