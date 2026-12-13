@@ -62,6 +62,25 @@ macOS   : ~/Library/Logs/CodexStatusMonitor/monitor.log
 
 默认主题：`sdgoods/codex/v1/devices/{device_id}/status`。身份不完整或使用 `default`、`REPLACE_ME` 时不会启动发布。
 
+### Workbuddy 通道排障
+
+界面 Workbuddy 行右侧的 **「诊断 Workbuddy」** 会就地检查数据库并写入报告：
+
+```
+Windows : %LOCALAPPDATA%\CodexStatusMonitor\workbuddy-diagnose.txt
+```
+
+报告包含：配置文件与 device_id 是否就绪、库路径/大小/WAL、能否打开、`sessions` 表缺哪些列、会话数与状态分布、
+未识别的状态、当前可发布任务、最新一条会话的活动时间（判断这个库是不是“还活着”），以及最近 15 行日志。
+对不上现象时，让对方点一下这个按钮，把文件发回来即可定位。
+
+读取层已按客户机器的真实情况加固：
+
+- **旧版库没有 `deleted_at` 列**：按实际列拼 SELECT，缺列只当作“不过滤”，不再整条通道报 `no such column`。
+- **库被独占 / 目录只读（无法建 `-shm`）**：自动复制 `.db` 与 `-wal`/`-shm` 到临时目录读副本，读完即删。
+- **最新会话的状态不认识**（如 `archived`）：先剔除再排序。以前 `max_tasks=1` 时一个不认识的状态就能占满唯一的槽位，导致整条通道一条都不发、而且完全静默；现在会记一行「忽略状态「x」」。
+- **排序优先级**：进行中的任务 > 非练习场 > 最近活动。设备只显示一行，所以跑着的任务一定抢到那一行，不会被刚点开的旧会话挤掉。
+
 ### 豆包（Doubao）通道
 
 豆包电脑版没有公开 API，本地数据库（`%LOCALAPPDATA%\Doubao\User Data\...\*.db`）是**加密的、不是 SQLite**，直读这条路已实测排除。程序改走两条路，按顺序尝试：

@@ -10,6 +10,7 @@ from monitor_engine import (
     MonitorManager,
     codex_recency,
     codex_state,
+    diagnose_workbuddy,
     doubao_events,
     enabled_platforms,
     evicted_ids,
@@ -166,7 +167,9 @@ class MonitorEngineTests(unittest.TestCase):
             self.assertEqual(dropped, [])
             self.assertEqual(published, 3)
             ids = [payload["task_id"] for payload in manager.publisher.payloads]
-            self.assertEqual(ids, ["s5", "s4", "s3"])
+            # s4 is the only session still running, so it takes the first slot
+            # even though s5 was touched more recently.
+            self.assertEqual(ids, ["s4", "s5", "s3"])
             completed = {payload["task_id"]: payload["detail"]["status"] for payload in manager.publisher.payloads}
             self.assertEqual(completed["s3"], "failed")
             self.assertEqual(completed["s5"], "canceled")
@@ -206,6 +209,79 @@ class MonitorEngineTests(unittest.TestCase):
             rows = read_workbuddy_sessions(database)
             self.assertEqual(rows[0]["id"], "real-session")
             self.assertEqual(project_name(rows[0]["cwd"], rows[0]["title"]), "demo")
+
+    def test_unknown_status_does_not_steal_the_only_slot(self) -> None:
+        """Newest session with an unmapped status used to hide the running one."""
+        with tempfile.TemporaryDirectory() as folder:
+            database = make_workbuddy_db(folder, [
+                ("real", "working", 100),
+                ("odd", "archived", 900),
+            ])
+            manager = self._manager()
+            _, published = manager._workbuddy_pass(database, 1, {})
+            self.assertEqual(published, 1)
+            self.assertEqual([item["task_id"] for item in manager.publisher.payloads], ["real"])
+
+    def test_older_schema_without_deleted_at_still_reads(self) -> None:
+        """A client whose sessions table lacks deleted_at must not kill the channel."""
+        with tempfile.TemporaryDirectory() as folder:
+            database = Path(folder) / "workbuddy.db"
+            connection = sqlite3.connect(database)
+            connection.execute(
+                "CREATE TABLE sessions (id TEXT PRIMARY KEY, cwd TEXT, title TEXT, status TEXT, "
+                "created_at INTEGER, updated_at INTEGER, last_activity_at INTEGER)"
+            )
+            connection.execute(
+                "INSERT INTO sessions VALUES ('old','C:\\w','老库任务','working',1,2,3)"
+            )
+            connection.commit()
+            connection.close()
+            rows = read_workbuddy_sessions(database)
+            self.assertEqual([row["id"] for row in rows], ["old"])
+            self.assertEqual(rows[0]["status"], "working")
+
+    def test_locked_database_falls_back_to_snapshot(self) -> None:
+        """Workbuddy holding an exclusive lock must not leave the channel blind."""
+        with tempfile.TemporaryDirectory() as folder:
+            database = make_workbuddy_db(folder, [("busy", "working", 5)])
+            holder = sqlite3.connect(database)
+            holder.execute("PRAGMA locking_mode=EXCLUSIVE")
+            holder.execute("BEGIN EXCLUSIVE")
+            try:
+                rows = read_workbuddy_sessions(database)
+            finally:
+                holder.rollback()
+                holder.close()
+            self.assertEqual([row["id"] for row in rows], ["busy"])
+
+    def test_unknown_status_is_reported_once(self) -> None:
+        """A status the mapping does not know must say so instead of vanishing."""
+        with tempfile.TemporaryDirectory() as folder:
+            database = make_workbuddy_db(folder, [("odd", "paused_by_user", 7)])
+            logs: list[str] = []
+            manager = MonitorManager({"identity": {"device_id": "sdg-test-01"}}, on_log=logs.append)
+            manager.publisher = RecordingPublisher()
+            manager._workbuddy_pass(database, 1, {})
+            manager._workbuddy_pass(database, 1, {})
+            hits = [line for line in logs if "paused_by_user" in line]
+            self.assertEqual(len(hits), 1)
+
+    def test_diagnose_reports_path_schema_and_statuses(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            database = make_workbuddy_db(folder, [("s1", "working", 9)])
+            config = normalize_config({"identity": {"device_id": "sdg-test-01"}})
+            config["watch"]["workbuddy"]["database"] = str(database)
+            report = "\n".join(diagnose_workbuddy(config))
+            self.assertIn(str(database), report)
+            self.assertIn("working", report)
+            self.assertIn("可发布任务", report)
+
+    def test_diagnose_explains_a_missing_database(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            config = normalize_config({"identity": {"device_id": "sdg-test-01"}})
+            config["watch"]["workbuddy"]["database"] = str(Path(folder) / "nope.db")
+            report = "\n".join(diagnose_workbuddy(config))
+            self.assertIn("文件不存在", report)
 
     # ---- Doubao channel ----
 

@@ -14,7 +14,9 @@ import logging
 import os
 import queue
 import re
+import shutil
 import sqlite3
+import tempfile
 import threading
 import time
 import uuid
@@ -25,6 +27,9 @@ from codex_reader import CodexReadError, CodexReader
 from doubao_reader import DEFAULT_CDP_PORT, DoubaoReader, doubao_pids, launch_debug, port_open
 
 DEVICE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{2,63}$")
+# Single source of truth: the diagnostics report and the release script both
+# read this, so a shipped build can never claim the wrong version.
+APP_VERSION = "2.3.5"
 RESERVED_IDS = {"default", "public", "unknown", "none", "replace_me", "replace-me"}
 STATUS_TOPIC_PREFIX = "sdgoods/codex/v1/devices/"
 SCHEMA = "sdgoods.codex.project-status.v1"
@@ -332,16 +337,193 @@ def open_workbuddy(path: Path) -> sqlite3.Connection:
     return connection
 
 
+# Fields the engine actually uses. Anything missing from an older client is
+# simply not selected, so one schema change cannot take the whole channel down.
+WORKBUDDY_FIELDS = ("id", "cwd", "title", "status", "created_at", "updated_at", "last_activity_at", "deleted_at")
+
+
+class WorkbuddySchemaError(RuntimeError):
+    """The file opens but is not a Workbuddy session database."""
+
+
+def _select_sessions(connection: sqlite3.Connection) -> list[dict[str, Any]]:
+    columns = {str(row[1]) for row in connection.execute("PRAGMA table_info(sessions)")}
+    if not {"id", "status"} <= columns:
+        raise WorkbuddySchemaError("sessions 表里没有 id/status 列，这不是 Workbuddy 的会话库")
+    picked = [name for name in WORKBUDDY_FIELDS if name in columns]
+    statement = f"SELECT {','.join(picked)} FROM sessions"
+    if "deleted_at" in columns:
+        statement += " WHERE deleted_at IS NULL"
+    return [dict(row) for row in connection.execute(statement).fetchall()]
+
+
+def _snapshot_database(path: Path) -> Path:
+    """Copy the database and its WAL sidecars so a locked file can be read."""
+    folder = Path(tempfile.mkdtemp(prefix="wb-snapshot-"))
+    target = folder / path.name
+    shutil.copy2(path, target)
+    for suffix in ("-wal", "-shm"):
+        sidecar = Path(str(path) + suffix)
+        if sidecar.is_file():
+            shutil.copy2(sidecar, str(target) + suffix)
+    return target
+
+
 def read_workbuddy_sessions(path: Path) -> list[dict[str, Any]]:
-    connection = open_workbuddy(path)
+    """Read the session table, tolerating schema drift and an exclusive lock.
+
+    Three things that are perfectly normal on a customer machine used to kill
+    this channel outright: an older client whose ``sessions`` table has no
+    ``deleted_at`` column, a database held under an exclusive lock, and a
+    profile folder where the read-only connection may not create ``-shm``.
+    The first is handled by building the SELECT from the real columns; the
+    other two by falling back to a copy of the file.
+    """
+    target = Path(path)
     try:
-        rows = connection.execute(
-            "SELECT id,cwd,title,status,created_at,updated_at,last_activity_at "
-            "FROM sessions WHERE deleted_at IS NULL"
-        ).fetchall()
-        return [dict(row) for row in rows]
+        connection = open_workbuddy(target)
+    except sqlite3.OperationalError:
+        if not target.is_file():
+            raise
+        connection = None
+    if connection is not None:
+        try:
+            return _select_sessions(connection)
+        except sqlite3.OperationalError:
+            pass  # locked / WAL without write access: try a snapshot instead
+        finally:
+            connection.close()
+    copy = _snapshot_database(target)
+    try:
+        connection = open_workbuddy(copy)
+        try:
+            return _select_sessions(connection)
+        finally:
+            connection.close()
     finally:
-        connection.close()
+        shutil.rmtree(copy.parent, ignore_errors=True)
+
+
+def _inspect_workbuddy(path: Path) -> dict[str, Any]:
+    """Everything the support report needs about one database file."""
+    facts: dict[str, Any] = {"path": path, "open": "", "columns": [], "missing": [], "statuses": {}}
+    try:
+        rows = read_workbuddy_sessions(path)
+    except Exception as exc:  # noqa: BLE001 - the reason IS the diagnosis
+        facts["open"] = f"失败 —— {exc}"
+        return facts
+    facts["open"] = "成功"
+    facts["rows"] = len(rows)
+    for row in rows:
+        key = str(row.get("status") or "(空)")
+        facts["statuses"][key] = facts["statuses"].get(key, 0) + 1
+    try:
+        connection = open_workbuddy(path)
+        try:
+            facts["columns"] = [str(row[1]) for row in connection.execute("PRAGMA table_info(sessions)")]
+        finally:
+            connection.close()
+    except sqlite3.Error:
+        pass
+    if facts["columns"]:
+        facts["missing"] = [name for name in WORKBUDDY_FIELDS if name not in facts["columns"]]
+    usable = [(row, workbuddy_state(row.get("status"))) for row in rows]
+    usable = [(row, state) for row, state in usable if state]
+    facts["usable"] = len(usable)
+    facts["newest_stamp"] = max((workbuddy_recency(row) for row, _ in usable), default=0)
+    if usable:
+        newest = max(usable, key=lambda item: workbuddy_recency(item[0]))[0]
+        facts["newest"] = (
+            str(newest.get("title") or newest.get("cwd") or newest.get("id") or ""),
+            str(newest.get("status") or ""),
+            workbuddy_state(newest.get("status")) or "",
+        )
+    return facts
+
+
+def _other_workbuddy_files(configured: Path) -> list[Path]:
+    """Other places a client may be writing its own workbuddy.db."""
+    candidates: list[Path] = []
+    roots = [Path.home() / ".workbuddy"]
+    for variable in ("APPDATA", "LOCALAPPDATA"):
+        base = os.environ.get(variable)
+        if base:
+            roots.append(Path(base) / "WorkBuddy")
+            roots.append(Path(base) / "Programs" / "WorkBuddy")
+    for root in roots:
+        if not root.is_dir():
+            continue
+        try:
+            candidates.extend(item for item in root.glob("*.db") if item.is_file())
+        except OSError:
+            continue
+    resolved = configured.resolve()
+    return [item for item in candidates if item.resolve() != resolved]
+
+
+def diagnose_workbuddy(config: dict[str, Any]) -> list[str]:
+    """Plain-text report of every place the Workbuddy channel can go silent."""
+    report: list[str] = [f"诊断时间：{time.strftime('%Y-%m-%d %H:%M:%S')}"]
+    section = (config.get("watch") or {}).get("workbuddy") or {}
+    channels = enabled_platforms(config)
+    report.append(f"已勾选渠道：{'、'.join(channels) if channels else '（一个都没勾）'}")
+    report.append(f"Workbuddy 渠道：{'已勾选' if section.get('enabled') else '未勾选 —— 不勾选就不会读数据库'}")
+    device_id = str((config.get("identity") or {}).get("device_id") or "").strip()
+    report.append(f"Device ID：{device_id or '（空 —— 不填无法发布，启动监听会直接报错）'}")
+    report.append(f"跟踪任务数：{section.get('max_tasks')}（设备只显示一行，默认只跟踪最新 1 个）")
+
+    path = expand_path(section.get("database"))
+    report.append(f"数据库路径：{path}")
+    if not path.is_file():
+        report.append("  文件不存在 —— 程序打开的不是 Workbuddy 正在写的那个库")
+        others = _other_workbuddy_files(path)
+        for item in others:
+            report.append(f"  但在别处发现：{item}（{item.stat().st_size / 1024:.0f} KB）")
+        return report
+
+    size = path.stat().st_size
+    report.append(f"  大小：{size / 1024 / 1024:.1f} MB" if size >= 1024 * 1024 else f"  大小：{size / 1024:.0f} KB")
+    for suffix, label in (("-wal", "WAL"), ("-shm", "SHM")):
+        side = Path(str(path) + suffix)
+        report.append(f"  {label}：{f'{side.stat().st_size / 1024:.0f} KB' if side.is_file() else '无（Workbuddy 没在写，或库不是 WAL 模式）'}")
+
+    facts = _inspect_workbuddy(path)
+    report.append(f"  打开：{facts['open']}")
+    if facts["open"] != "成功":
+        report.append("  → 这一步失败就是通道不通的原因，把这段发给维护者")
+        return report
+    if facts["columns"]:
+        report.append(f"  表结构：sessions 共 {len(facts['columns'])} 列；缺少 {facts['missing'] or '无'}")
+    report.append(f"  会话数：{facts['rows']}（已排除已删除）")
+    if facts["statuses"]:
+        spread = "、".join(f"{key}×{count}" for key, count in sorted(facts["statuses"].items(), key=lambda kv: -kv[1]))
+        report.append(f"  状态分布：{spread}")
+    unknown = [key for key in facts["statuses"] if not workbuddy_state(key)]
+    if unknown:
+        report.append(f"  未识别的状态：{'、'.join(unknown)} —— 这些会话会被跳过且不报错")
+    if not facts["rows"]:
+        report.append("  库里一个会话都没有 —— 这个账户下 Workbuddy 还没跑过任务，或者这不是它正在写的库")
+        for item in _other_workbuddy_files(path):
+            report.append(f"  但别处还有：{item}（{item.stat().st_size / 1024:.0f} KB）")
+    elif not facts["usable"]:
+        report.append("  没有任何可发布的任务（状态全都不认识）")
+    else:
+        title, raw, mapped = facts["newest"]
+        report.append(f"  可发布任务：{facts['usable']} 个；最新一个「{title[:30]}」{raw} → {mapped.upper()}")
+    newest_stamp = int(facts.get("newest_stamp") or 0)
+    if newest_stamp > 0:
+        seconds = newest_stamp / 1000 if newest_stamp > 10**11 else newest_stamp
+        age = max(0, int(time.time() - seconds))
+        if age >= 86400:
+            span = f"{age // 86400} 天前"
+        elif age >= 3600:
+            span = f"{age // 3600} 小时前"
+        else:
+            span = f"{age // 60} 分钟前"
+        report.append(f"  最新活动：{time.strftime('%Y-%m-%d %H:%M', time.localtime(seconds))}（{span}）")
+        if age > 86400:
+            report.append("  → 这个库一天以上没动过：位置对，但它不是 Workbuddy 正在写的那个库")
+    return report
 
 
 def _basename(raw: str) -> str:
@@ -547,6 +729,10 @@ class MonitorManager:
         # idle" apart from "cannot read it at all" — with only edge publishing
         # an idle Doubao produces no output whatsoever.
         self._doubao_status: dict[str, Any] = {}
+        # Statuses the mapping does not know about, and whether the empty-database
+        # warning was already shown, so a silent database is explained once.
+        self._wb_unknown: set[str] = set()
+        self._wb_empty_warned = False
         self.publisher: MQTTOutput | None = None
 
     @property
@@ -738,19 +924,65 @@ class MonitorManager:
             self._stop.wait(delay)
 
     def _workbuddy_pass(self, database: Path, limit: int, signatures: dict[str, tuple[str, int]]) -> tuple[list[str], int]:
-        """One scan of the Workbuddy database. Returns (evicted ids, publish count)."""
+        """One scan of the Workbuddy database. Returns (evicted ids, publish count).
+
+        The window is ranked *after* dropping rows whose status is unknown: with
+        ``max_tasks=1`` a single unrecognised status used to take the only slot
+        and leave the channel publishing nothing at all, silently.
+        """
         rows = read_workbuddy_sessions(database)
-        window = rank_items(rows, limit, workbuddy_recency)
-        keep = [str(row.get("id") or "") for row in window]
+        usable: list[tuple[dict[str, Any], str]] = []
+        unknown: dict[str, int] = {}
+        for row in rows:
+            state = workbuddy_state(row.get("status"))
+            if state:
+                usable.append((row, state))
+            else:
+                key = str(row.get("status") or "(空)")
+                unknown[key] = unknown.get(key, 0) + 1
+        for value in sorted(unknown):
+            if value in self._wb_unknown:
+                continue
+            self._wb_unknown.add(value)
+            self._emit_log(
+                f"Workbuddy 忽略状态「{value}」（{unknown[value]} 个会话）：程序里没有这个状态，"
+                "既不发布也不报错。如果这正是任务进行中的状态，请把这行反馈给维护者"
+            )
+        if not usable:
+            if not self._wb_empty_warned:
+                self._wb_empty_warned = True
+                if rows:
+                    self._emit_log(
+                        f"Workbuddy：数据库里有 {len(rows)} 个会话，但状态都不在识别范围内，暂时没有可发布的任务"
+                    )
+                else:
+                    self._emit_log(
+                        "Workbuddy：数据库里没有任何会话。要么这个账户还没跑过任务，"
+                        "要么程序打开的不是 Workbuddy 正在写的那个 workbuddy.db"
+                    )
+            return [], 0
+        self._wb_empty_warned = False
+
+        def priority(item: tuple[dict[str, Any], str]) -> tuple[int, int, int]:
+            row, state = item
+            # A running task must win the single slot even when an idle chat was
+            # touched more recently; playground chats only break ties.
+            return (
+                0 if state in ACTIVE_STATES else 1,
+                1 if _as_int(row.get("is_playground")) else 0,
+                -workbuddy_recency(row),
+            )
+
+        window = sorted(usable, key=priority)[: max(1, int(limit or 1))]
+        keep = [str(row.get("id") or "") for row, _ in window]
         dropped = evicted_ids(list(signatures), keep)
         for task_id in dropped:
             signatures.pop(task_id, None)
             self._forget("Workbuddy", task_id)
         published = 0
-        for row in window:
+        for row, state in window:
             task_id = str(row.get("id") or "").strip()
-            state = workbuddy_state(row.get("status"))
-            if not task_id or not state:
+            if not task_id:
                 continue
             signature = (str(row.get("status") or ""), _as_int(row.get("updated_at")))
             if signatures.get(task_id) == signature:

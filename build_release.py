@@ -11,12 +11,20 @@ The end-user package is skipped (with a warning) when no frozen build exists.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-APP_VERSION = "2.3.4"
+# Read the version out of the engine instead of duplicating it: a package that
+# says v2.3.4 in its file name while the running app reports something else is
+# impossible to support.
+APP_VERSION = re.search(
+    r'^APP_VERSION = "([^"]+)"',
+    (ROOT / "monitor_engine.py").read_text(encoding="utf-8"),
+    re.MULTILINE,
+).group(1)
 OUT_SOURCE = ROOT.parent / "codex-status-monitor-release.zip"
 OUT_USER = ROOT.parent / f"CodexStatusMonitor-v{APP_VERSION}-win64.zip"
 FILES = [

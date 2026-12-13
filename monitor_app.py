@@ -19,11 +19,13 @@ from typing import Any
 import autostart
 from doubao_reader import DEFAULT_CDP_PORT, DoubaoRunning, launch_debug
 from monitor_engine import (
+    APP_VERSION,
     DEFAULT_CONFIG,
     DEFAULT_DATABASE,
     DEFAULT_MAX_TASKS,
     PLATFORMS,
     MonitorManager,
+    diagnose_workbuddy,
     enabled_platforms,
     normalize_config,
     status_topic,
@@ -295,6 +297,9 @@ class MonitorApp(tk.Tk):
         ttk.Entry(channels, width=6, textvariable=self.vars["wb_interval"]).grid(row=3, column=5, sticky="w")
         ttk.Label(channels, text="数据库").grid(row=4, column=2, sticky="e", padx=(18, 4))
         ttk.Entry(channels, textvariable=self.vars["wb_db"]).grid(row=4, column=3, columnspan=3, sticky="ew")
+        ttk.Button(channels, text="诊断 Workbuddy", command=self._diagnose_workbuddy).grid(
+            row=4, column=6, sticky="w", padx=(10, 0)
+        )
 
         ttk.Separator(channels).grid(row=5, column=0, columnspan=6, sticky="ew", pady=8)
         ttk.Checkbutton(channels, text="豆包（Doubao）", variable=self.vars["db_enabled"]).grid(row=6, column=0, sticky="w")
@@ -456,6 +461,49 @@ class MonitorApp(tk.Tk):
         if not enabled_platforms(config):
             raise ValueError("请至少勾选一个监听渠道")
         return config
+
+    def _diagnose_workbuddy(self) -> None:
+        """Write a support report covering every way this channel goes quiet.
+
+        The channel can be silent for reasons that leave no trace at all (an
+        unknown status, a database with no sessions, the newest row being a
+        playground chat), so the report dumps the database facts instead of
+        asking the user to describe the symptom.
+        """
+        try:
+            config = self._collect_config()
+        except ValueError:
+            # Diagnosing must work while the form is still incomplete.
+            config = normalize_config(self.config_data)
+            config["identity"] = {"device_id": str(self.vars["device_id"].get()).strip()}
+            config["watch"]["workbuddy"]["enabled"] = bool(self.vars["wb_enabled"].get())
+            config["watch"]["workbuddy"]["database"] = (
+                str(self.vars["wb_db"].get()).strip() or DEFAULT_DATABASE
+            )
+        lines = diagnose_workbuddy(config)
+        lines.append("")
+        lines.append(f"程序版本：{APP_VERSION}")
+        lines.append(f"日志文件：{LOG_PATH}")
+        try:
+            tail = LOG_PATH.read_text(encoding="utf-8", errors="replace").splitlines()[-15:]
+        except OSError:
+            tail = []
+        if tail:
+            lines.append("最近日志：")
+            lines.extend(f"  {line}" for line in tail)
+        target = LOG_DIR / "workbuddy-diagnose.txt"
+        try:
+            LOG_DIR.mkdir(parents=True, exist_ok=True)
+            target.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        except OSError as exc:
+            messagebox.showerror("诊断失败", f"写不进报告文件：{exc}")
+            return
+        for line in lines:
+            self._log(line)
+        messagebox.showinfo(
+            "诊断完成",
+            f"报告已写入：\n{target}\n\n把这份文件发给维护者，里面的信息足够定位问题。",
+        )
 
     def _persist(self, config: dict[str, Any], silent: bool = False) -> bool:
         try:
